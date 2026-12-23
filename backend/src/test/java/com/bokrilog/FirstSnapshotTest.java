@@ -1727,19 +1727,37 @@ class FirstSnapshotTest extends AuthFlowTestBase {
         }
     }
 
+    /**
+     * 늦은 워커가 발행 트랜잭션 안에서 계정 생명주기 행을 기다리는 동안 점유 번호(fence)를 올린다. 워커는 메모리 guard를 이미
+     * 지났으므로 이 발행을 막을 수 있는 것은 DB의 {@code fencing_generation} 검사뿐이다.
+     */
     @Test
     void staleFenceCannotPublishAfterLeaseOwnershipChanges() throws Exception {
-        UUID user=connect(DevBybitStub.Scenario.SLOW_WALLET);
-        UUID job=sync.admit(user,"stale-fence").orElseThrow().jobId();
-        for (int i=0;i<50;i++) {
-            if (sync.job(user,job).orElseThrow().status().equals("RUNNING")) break;
-            Thread.sleep(50);
+        UUID user=connect(DevBybitStub.Scenario.UTA2);
+        UUID job;
+        long claimed;
+        String late;
+        AutoCloseable lifecycle=holdRowLock(
+                "SELECT user_id FROM identity_account_lifecycle WHERE user_id=:id FOR UPDATE",user,() -> {});
+        try {
+            job=sync.admit(user,"stale-fence").orElseThrow().jobId();
+            late=awaitTransactionBlockedOn("identity_account_lifecycle");
+            claimed=jdbc().sql("SELECT fencing_generation FROM sync_job WHERE job_id=:j").param("j",job)
+                    .query(Long.class).single();
+            jdbc().sql("UPDATE sync_job SET fencing_generation=fencing_generation+1 WHERE job_id=:j")
+                    .param("j",job).update();
+        } finally {
+            lifecycle.close();
         }
-        assertThat(sync.job(user,job).orElseThrow().status()).isEqualTo("RUNNING");
-        jdbc().sql("UPDATE sync_job SET fencing_generation=fencing_generation+1 WHERE job_id=:j")
-                .param("j",job).update();
-        Thread.sleep(2000);
+        awaitTransactionEnded(late);
+        // 발행이 롤백된 뒤 워커가 작업을 BLOCKED로 맺으려는 시도까지 기다린다. 그 시도도 옛 번호라 아무것도 바꾸지 못한다.
+        Thread.sleep(QUIET_WINDOW);
+        assertThat(jdbc().sql("SELECT status||'|'||fencing_generation||'|'||(finished_at IS NULL) FROM sync_job "
+                + "WHERE job_id=:j").param("j",job).query(String.class).single())
+                .isEqualTo("RUNNING|"+(claimed+1)+"|true");
         assertThat(jdbc().sql("SELECT count(*) FROM sync_source_snapshot WHERE user_id=:u")
+                .param("u",user).query(Integer.class).single()).isZero();
+        assertThat(jdbc().sql("SELECT count(*) FROM portfolio_snapshot WHERE user_id=:u")
                 .param("u",user).query(Integer.class).single()).isZero();
         assertThat(jdbc().sql("SELECT count(*) FROM portfolio_current_snapshot")
                 .query(Integer.class).single()).isZero();
@@ -4835,6 +4853,21 @@ class FirstSnapshotTest extends AuthFlowTestBase {
             Thread.sleep(50);
         }
         throw new AssertionError("no statement ever waited on a lock: "+fragment);
+    }
+
+    /** {@code fragment}를 담은 문에서 잠금을 기다리는 트랜잭션이 생길 때까지 기다리고, 그 트랜잭션의 식별값을 돌려준다. */
+    private String awaitTransactionBlockedOn(String fragment) throws InterruptedException {
+        return pollUntil(Duration.ofSeconds(10),()->jdbc().sql("SELECT pid||'|'||xact_start FROM pg_stat_activity "
+                + "WHERE wait_event_type='Lock' AND query LIKE :q").param("q","%"+fragment+"%")
+                .query(String.class).optional(),Optional::isPresent)
+                .orElseThrow(()->new AssertionError("no transaction ever waited on a lock: "+fragment));
+    }
+
+    /** {@link #awaitTransactionBlockedOn}이 돌려준 트랜잭션이 커밋이든 롤백이든 끝날 때까지 기다린다. */
+    private void awaitTransactionEnded(String transaction) throws InterruptedException {
+        boolean open=pollUntil(Duration.ofSeconds(10),()->jdbc().sql("SELECT EXISTS(SELECT 1 FROM pg_stat_activity "
+                + "WHERE pid||'|'||xact_start=:t)").param("t",transaction).query(Boolean.class).single(),still->!still);
+        if (open) throw new AssertionError("the late worker's transaction never ended");
     }
 
     private void awaitBlockedOnPlanLock() throws InterruptedException {
