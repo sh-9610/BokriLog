@@ -550,8 +550,7 @@ class SupportInquiryTest extends OperatorTestBase {
         Map<String, Object> fields = topLevelFieldsOf(metrics.body());
         assertThat(fields).containsEntry("due", 4).containsEntry("metTarget", 3).containsEntry("calendarPending", 0)
                 .containsEntry("measured", 3).containsEntry("calendarVersion", SupportInquiryApi.CALENDAR_VERSION)
-                .containsEntry("from", "2026-09-01").containsEntry("to", "2026-12-31")
-                .containsEntry("purgeHorizon", null);
+                .containsEntry("from", "2026-09-01").containsEntry("to", "2026-12-31");
         // 달성률·중앙값은 JSON 숫자다(문자열이 아니다).
         var tree = tools.jackson.databind.json.JsonMapper.builder().build().readTree(metrics.body());
         assertThat(tree.get("ratePercent").isNumber()).isTrue();
@@ -560,6 +559,13 @@ class SupportInquiryTest extends OperatorTestBase {
         var pending = get(OperatorController.INQUIRY_METRICS_PATH + "?from=2027-12-01&to=2027-12-31",
                 operator.cookie());
         assertThat(topLevelFieldsOf(pending.body())).containsEntry("due", 0).containsEntry("calendarPending", 1);
+        // 기간이 보존 경계 안이면 경계를 싣지 않는다. 고정 날짜는 90일 뒤 경계 밖이 되므로 오늘을 기준으로 잡는다. 이 기간에는
+        // 방금 접수한 미답변 문의가 들어 있고, 목표가 아직 오지 않아 분모는 0이다.
+        LocalDate today = LocalDate.now(SEOUL);
+        var recent = get(OperatorController.INQUIRY_METRICS_PATH + "?from=" + today.minusDays(30) + "&to="
+                + today.plusDays(1), operator.cookie());
+        assertThat(recent.statusCode()).as(recent.body()).isEqualTo(200);
+        assertThat(topLevelFieldsOf(recent.body())).containsEntry("purgeHorizon", null).containsEntry("due", 0);
         // 기간이 보존 경계(지금 − 90일)보다 앞서면 그 경계를 싣는다 — 그 이전 해결 문의는 지워져 집계에 없다.
         var early = get(OperatorController.INQUIRY_METRICS_PATH + "?from=2026-01-01&to=2026-12-31",
                 operator.cookie());
