@@ -2,7 +2,7 @@
 title: 'Deferred Work 해소 원장'
 status: living
 created: '2026-09-02'
-updated: '2026-11-21'
+updated: '2026-12-23'
 applies_to: '_bmad-output/implementation-artifacts/deferred-work.md'
 decision_baseline: 'ERD-1.0.0'
 ---
@@ -17,10 +17,16 @@ decision_baseline: 'ERD-1.0.0'
 
 | 상태 | 건수 |
 |---|---|
-| 해소 | 43 |
-| 부분 해소 | 26 |
-| 미해소 | 140 |
+| 해소 | 44 |
+| 부분 해소 | 28 |
+| 미해소 | 137 |
 | 미판정 | 0 |
+
+**2026-12-23 갱신(첫 스냅샷 fence 시험 보강, 기준 `fd84086`).** 시험 코드만 바꿨고 운영 코드는 그대로다.
+- **해소:** 89. 고정 대기를 행 잠금으로 바꿔 늦은 워커가 발행 트랜잭션 안에 있을 때 fence를 올린다.
+- **부분 해소:** 90(고정 대기 다섯 중 하나 제거)·91(fence 시험 셋 중 첫 스냅샷 하나가 결정적이 됨). 환산과 최초 수집 시험은 남는다.
+- **이 작업이 append한 defer:** 없다.
+- **표:** 209건이다(해소 44·부분 해소 28·미해소 137·미판정 0).
 
 **2026-11-21 갱신(CI-PLAN 1.4.0 PR #169 done 전환, merge commit 2937edb).** PR #169의 산출물과 검증 기록을 기준으로 판정했다.
 - **해소:** 146·185. 1.4.0이 현재 job 그래프·backup-rehearsal·backup-restore 분류·timeout 실측을 as-built로 반영했다.
@@ -1043,17 +1049,30 @@ interval을 layout effect로 옮겨 그 상태를 그린 커밋에서 걸리고 
 
 **미해소 잔여:** 대기를 스텁 지연보다 여유 있게 늘릴지, 항목 90의 계수기로 "느린 응답을 보냈다"를 관측한 뒤 단정할지. 주인 없음.
 
+**해소(2026-12-23, 첫 스냅샷 fence 시험 보강, 기준 `fd84086`).** 위 두 선택지 대신 시험이 계정 생명주기 행을 잠가 둔다. 워커가 발행 트랜잭션 안에서 그 행을 기다리는 것을 `pg_stat_activity`로 본 뒤 `fencing_generation`을 올리고 잠금을 푼다. 단정은 그 트랜잭션이 끝난 뒤에 한다. `SLOW_WALLET`과 `Thread.sleep(2000)`은 이 시험에서 없어졌다.
+- **바꾸기 전:** `SyncJobRepository`의 `owns`·`lockOwned`·`finish`에서 fence 조건을 모두 지운 임시 변형본에서 12회 중 10회 통과했다.
+- **바꾼 뒤:** 같은 변형본에서 12회 모두 실패하고, 원래 코드에서 12회 모두 통과한다.
+- **한계:** `finish`의 조건 하나만 지운 변형본은 `lockOwned`가 먼저 막아 12회 모두 통과한다. 이 시험은 조건 하나하나가 아니라 늦은 발행이 막히는 결과를 본다.
+
 ### 90. 느린 스텁 호출 중의 늦은 워커를 기다리는 고정 대기 묶음
 
 **미해소(2026-10-15, 판정 라운드, 기준 `189c16b`).** `spec-backend-test-speed.md`가 append했다. 고정 대기는 `FirstSnapshotTest.java:582`(2500)·`:626`(3000)·`:1172`·`:1194`(2500)·`:1665`(2000ms)에 그대로 있다. 시험 표면 `BybitStubConfiguration`에는 경로별 요청 수 계수기(`:115-134`)만 있고 "느린 응답을 보냈다"를 세는 계수기는 없다. `spec-backend-test-speed.md:50`이 이 묶음을 "유지"로 분류한 상태가 바뀌지 않았다.
 
 **미해소 잔여:** 스텁 시험 표면에 느린 응답 완료 계수기를 더하고 `QUIET_WINDOW`로 바꾸는 일. 주인 없음.
 
+**부분 해소(2026-12-23, 첫 스냅샷 fence 시험 보강, 기준 `fd84086`).** 항목 89의 2000ms 대기 하나가 행 잠금으로 바뀌어 없어졌다. 나머지 넷은 `FirstSnapshotTest.java:658`(2500)·`:702`(3000)·`:1248`·`:1270`(2500)에 그대로 있다.
+
+**미해소 잔여:** 남은 고정 대기 넷. 주인 없음.
+
 ### 91. 세 fence 시험이 DB fence를 확률적으로만 지난다
 
 **미해소(2026-10-15, 판정 라운드, 기준 `189c16b`).** `spec-backend-test-speed.md`가 append했다. heartbeat는 여전히 5초 고정이고(`backend/src/main/java/com/bokrilog/sync/internal/FirstSnapshotWorker.java:81`, `@Scheduled(fixedDelay=5000)`) 메모리 guard를 건너뛰고 DB fence(`fencing_generation=:g`)만 결정적으로 보는 시험은 생기지 않았다. DB fence 회귀는 지금도 heartbeat가 창을 놓친 실행에서만 잡힌다.
 
 **미해소 잔여:** 메모리 guard를 우회하는 결정적 DB fence 시험. 주인 없음. 항목 89·90과 함께 보는 편이 싸다.
+
+**부분 해소(2026-12-23, 첫 스냅샷 fence 시험 보강, 기준 `fd84086`).** `staleFenceCannotPublishAfterLeaseOwnershipChanges`는 워커가 메모리 guard를 지나 발행 트랜잭션에 들어간 뒤에 fence를 올리므로 매 실행이 DB fence를 지난다(검증은 항목 89).
+
+**미해소 잔여:** 환산(`staleConversionFenceCannotPublishOrFinishTheAttempt`)과 최초 수집(`staleInitialCollectionFenceCannotPublishCandidate`)의 fence 시험. 주인 없음.
 
 ### 92. 개발·CI compose가 워커 dispatch를 운영 기본 1초로 돌린다
 
